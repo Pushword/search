@@ -7,9 +7,19 @@ namespace Pushword\Search\Tests;
 use Loupe\Loupe\Internal\Index\IndexInfo;
 use PDO;
 use PHPUnit\Framework\Attributes\Group;
+use Pushword\Core\Cache\RenderEpoch;
+use Pushword\Core\Entity\Page;
+use Pushword\Core\Repository\PageRepository;
 use Pushword\Core\Site\SiteRegistry;
 use Pushword\Search\Event\SearchDocumentEvent;
+use Pushword\Search\EventSubscriber\StaticSearchSubscriber;
+use Pushword\Search\Service\ExtractedTextCache;
+use Pushword\Search\Service\Indexer;
+use Pushword\Search\Service\IndexManager;
+use Pushword\Search\Service\TextExtractor;
+use Pushword\StaticGenerator\Event\StaticPageRenderedEvent;
 use Pushword\StaticGenerator\Event\StaticPostGenerateEvent;
+use Pushword\StaticGenerator\Event\StaticPreGenerateEvent;
 
 use function Safe\json_decode;
 
@@ -97,6 +107,95 @@ final class StaticSearchSubscriberTest extends KernelTestCase
     }
 
     /**
+     * Rendering every body again to index it was most of an incremental build and a third
+     * of a full one. A marker planted in the cache shows which texts are reused: those the
+     * build has just rendered, and those of older builds when it is incremental.
+     */
+    public function testTheIndexReusesTheTextsOfRenderedPages(): void
+    {
+        [$page, $host, $epoch] = $this->firstIndexedPage();
+        $text = $this->contentOf(self::getContainer()->get(Indexer::class)->buildDocumentsForHost($host));
+        $plant = static fn (string $marker) => self::getContainer()->get(ExtractedTextCache::class)->remember($host, $page, $epoch, $marker);
+
+        $plant('older build');
+        self::assertSame('older build', $this->contentAfterBuild(incremental: true));
+        self::assertSame(mb_substr($text, 0, self::JSON_CONTENT_LENGTH), $this->contentAfterBuild());
+        self::assertSame('this build', $this->contentAfterBuild(rendering: static fn () => $plant('this build')));
+    }
+
+    public function testARenderedPageLeavesItsTextToTheIndex(): void
+    {
+        [$page, $host, $epoch] = $this->firstIndexedPage();
+        $container = self::getContainer();
+        $cache = $container->get(ExtractedTextCache::class);
+        $remembered = static fn (): string => $cache->get($host, $page, $epoch, static fn (): string => 'not remembered');
+        $rendered = new StaticPageRenderedEvent($page, $epoch);
+
+        $cache->clear($host);
+        $container->get(EventDispatcherInterface::class)->dispatch($rendered);
+        self::assertSame($container->get(TextExtractor::class)->extract($page), $remembered());
+
+        $cache->clear($host);
+        new StaticSearchSubscriber($container->get(Indexer::class), $cache, $container->get(IndexManager::class), new Filesystem(), indexOnStatic: false, staticMode: 'both')
+            ->onPageRendered($rendered);
+        self::assertSame('not remembered', $remembered());
+
+        $cache->clear($host);
+        $page->metaRobots = 'noindex';
+        $container->get(EventDispatcherInterface::class)->dispatch($rendered);
+        self::assertSame('not remembered', $remembered());
+    }
+
+    /** The index extracts the text itself at the end, and reports what fails: the build goes on. */
+    public function testAPageWhoseTextCannotBeExtractedDoesNotStopTheBuild(): void
+    {
+        [$page, $host, $epoch] = $this->firstIndexedPage();
+        $page->mainContent = "not UTF-8: caf\xE9";
+        $container = self::getContainer();
+        $cache = $container->get(ExtractedTextCache::class);
+        $cache->clear($host);
+
+        $container->get(EventDispatcherInterface::class)->dispatch(new StaticPageRenderedEvent($page, $epoch));
+
+        self::assertSame('not remembered', $cache->get($host, $page, $epoch, static fn (): string => 'not remembered'));
+    }
+
+    /** @return array{Page, string, string} the page, its host and the epoch a build would stamp it with */
+    private function firstIndexedPage(): array
+    {
+        self::bootKernel();
+        $container = self::getContainer();
+        $host = $container->get(SiteRegistry::class)->get('localhost.dev')->getMainHost();
+        $pages = $container->get(PageRepository::class)->getIndexablePagesQuery($host, '')->getQuery()->getResult();
+        self::assertIsArray($pages);
+        self::assertNotEmpty($pages);
+        self::assertInstanceOf(Page::class, $pages[0]);
+
+        return [$pages[0], $host, $container->get(RenderEpoch::class)->get($host)];
+    }
+
+    /** @param ?callable(): void $rendering */
+    private function contentAfterBuild(bool $incremental = false, ?callable $rendering = null): string
+    {
+        $dir = $this->generateStatic(incremental: $incremental, rendering: $rendering);
+
+        try {
+            return $this->contentOf($this->readSearchJson($dir));
+        } finally {
+            new Filesystem()->remove($dir);
+        }
+    }
+
+    /** @param array<mixed> $documents in page order */
+    private function contentOf(array $documents): string
+    {
+        self::assertIsArray($documents[0]);
+        self::assertIsString($documents[0]['content']);
+
+        return $documents[0]['content'];
+    }
+
+    /**
      * A generation that reported errors would ship a search index built from a
      * broken render, so nothing is written at all.
      */
@@ -115,10 +214,11 @@ final class StaticSearchSubscriberTest extends KernelTestCase
     /**
      * @param ?callable(SearchDocumentEvent): void $documentListener
      * @param array<string>                        $errors
+     * @param ?callable(): void                    $rendering        what happens while the pages are rendered
      *
      * @return string the static directory the subscriber wrote into
      */
-    private function generateStatic(?callable $documentListener = null, array $errors = []): string
+    private function generateStatic(?callable $documentListener = null, array $errors = [], bool $incremental = false, ?callable $rendering = null): string
     {
         self::bootKernel();
         $container = self::getContainer();
@@ -132,7 +232,12 @@ final class StaticSearchSubscriberTest extends KernelTestCase
         $dir = sys_get_temp_dir().'/pw-search-static-'.uniqid();
         new Filesystem()->mkdir($dir);
 
-        $dispatcher->dispatch(new StaticPostGenerateEvent($app, $dir, false, $errors));
+        $dispatcher->dispatch(new StaticPreGenerateEvent($app, $dir, $incremental));
+        if (null !== $rendering) {
+            $rendering();
+        }
+
+        $dispatcher->dispatch(new StaticPostGenerateEvent($app, $dir, $incremental, $errors));
 
         return $dir;
     }
